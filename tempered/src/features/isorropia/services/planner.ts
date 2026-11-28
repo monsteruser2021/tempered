@@ -275,7 +275,7 @@ function allocateCents(totalCents: number, weightedCategories: { category: strin
   return new Map(allocations.map((item) => [item.category, item.cents]));
 }
 
-function suggestDraftAllocation(amount: number, currency: Currency, balances: Record<string, number>) {
+export function suggestDraftAllocation(amount: number, currency: Currency, balances: Record<string, number>) {
   const categories = PLANNER_CATEGORIES[currency];
   const totalCents = Math.round(amount * 100);
   const deficits = categories

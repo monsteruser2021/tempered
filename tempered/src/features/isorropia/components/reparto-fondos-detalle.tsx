@@ -13,7 +13,7 @@ import {
   where,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
-import { approvePlannedIncomeDraft, PLANNER_CATEGORIES } from "@/features/isorropia/services/planner";
+import { approvePlannedIncomeDraft, PLANNER_CATEGORIES, suggestDraftAllocation } from "@/features/isorropia/services/planner";
 import type { Currency } from "@/features/isorropia/services/debt-payments";
 import BackButton from "@/shared/ui/back-button";
 import { useSession } from "@/shared/auth/session-context";
@@ -27,6 +27,7 @@ type Income = {
   percentages: Percentages;
   date: string;
 };
+type BalanceTransaction = { category: string; income: number; expense: number };
 type IncomeDraft = {
   id: string;
   repartoId: string;
@@ -48,11 +49,17 @@ const emptyPercentages = (currency: Currency): Percentages =>
   Object.fromEntries(categoriesByCurrency[currency].map((category) => [category, 0]));
 const emptyPercentageInputs = (currency: Currency): PercentageInputs =>
   Object.fromEntries(categoriesByCurrency[currency].map((category) => [category, ""]));
+const finiteAmount = (value: unknown) => {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? amount : 0;
+};
 
 export default function RepartoFondosDetalle({ repartoId, draftId }: Props) {
   const { userId: currentUserId } = useSession();
   const [isOwner, setIsOwner] = useState(false);
   const [incomes, setIncomes] = useState<Income[]>([]);
+  const [transactions, setTransactions] = useState<BalanceTransaction[]>([]);
+  const [dollarTransactions, setDollarTransactions] = useState<BalanceTransaction[]>([]);
   const [approvedDollarDrafts, setApprovedDollarDrafts] = useState<IncomeDraft[]>([]);
   const [draft, setDraft] = useState<IncomeDraft | null>(null);
   const [draftLoading, setDraftLoading] = useState(Boolean(draftId));
@@ -67,6 +74,7 @@ export default function RepartoFondosDetalle({ repartoId, draftId }: Props) {
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [saving, setSaving] = useState(false);
+  const percentagesCustomized = useRef(false);
   const categories = categoriesByCurrency[currency];
 
   useEffect(() => {
@@ -102,6 +110,34 @@ export default function RepartoFondosDetalle({ repartoId, draftId }: Props) {
       () => setErrorMsg("No se pudieron cargar los ingresos."),
     );
   }, [currentUserId, repartoId, isOwner]);
+
+  useEffect(() => {
+    if (typeof currentUserId !== "string" || currentUserId.trim() === "" || !isOwner) return;
+
+    const stopTransactions = onSnapshot(
+      collection(db, "distributions", repartoId, "transactions"),
+      (snapshot) => setTransactions(snapshot.docs.map((item) => ({
+        category: String(item.data().category ?? ""),
+        income: finiteAmount(item.data().incomeBs),
+        expense: finiteAmount(item.data().expenseBs),
+      }))),
+      () => setErrorMsg("No se pudieron cargar los saldos en bolívares."),
+    );
+    const stopDollarTransactions = onSnapshot(
+      collection(db, "distributions", repartoId, "dollarTransactions"),
+      (snapshot) => setDollarTransactions(snapshot.docs.map((item) => ({
+        category: String(item.data().category ?? ""),
+        income: finiteAmount(item.data().incomeUsd),
+        expense: finiteAmount(item.data().expenseUsd),
+      }))),
+      () => setErrorMsg("No se pudieron cargar los saldos en dólares."),
+    );
+
+    return () => {
+      stopTransactions();
+      stopDollarTransactions();
+    };
+  }, [currentUserId, isOwner, repartoId]);
 
   useEffect(() => {
     if (typeof currentUserId !== "string" || currentUserId.trim() === "" || !isOwner) return;
@@ -221,10 +257,43 @@ export default function RepartoFondosDetalle({ repartoId, draftId }: Props) {
     [incomes],
   );
 
+  const currentBalances = useMemo(() => {
+    const balances: Record<Currency, Percentages> = {
+      Bs: emptyPercentages("Bs"),
+      "$": emptyPercentages("$"),
+    };
+    incomes.forEach((income) => {
+      categoriesByCurrency.Bs.forEach((category) => {
+        balances.Bs[category] += finiteAmount(income.totalBs) * finiteAmount(income.percentages[category]) / 100;
+      });
+    });
+    transactions.forEach((item) => {
+      if (item.category in balances.Bs) balances.Bs[item.category] += item.income - item.expense;
+    });
+    dollarTransactions.forEach((item) => {
+      if (item.category in balances["$"]) balances["$"][item.category] += item.income - item.expense;
+    });
+    return balances;
+  }, [dollarTransactions, incomes, transactions]);
+
   const percentages = Object.fromEntries(categories.map((category) => [category, Number(percentageInputs[category]) || 0])) as Percentages;
   const percentageTotal = Object.values(percentages).reduce((sum, value) => sum + value, 0);
   const amount = Number(totalBs);
   const previewTotal = Number.isFinite(amount) && amount > 0 ? amount : 0;
+  const suggestedAllocation = useMemo(
+    () => previewTotal >= 0.01 ? suggestDraftAllocation(previewTotal, currency, currentBalances[currency]) : null,
+    [currency, currentBalances, previewTotal],
+  );
+  const deficitEstimates = useMemo(
+    () => categories.flatMap((category) => {
+      const balance = draft
+        ? finiteAmount(draft.negativeBalances[category])
+        : currentBalances[currency][category];
+      return balance < -0.005 ? [{ category, amount: Math.abs(balance) }] : [];
+    }),
+    [categories, currentBalances, currency, draft],
+  );
+  const totalDeficit = deficitEstimates.reduce((sum, item) => sum + item.amount, 0);
   const percentageProgress = Math.min(100, Math.max(0, percentageTotal));
   const percentageDifference = Number(Math.abs(100 - percentageTotal).toFixed(4)).toString();
   const balanceAmount = previewTotal * Math.abs(100 - percentageTotal) / 100;
@@ -236,7 +305,22 @@ export default function RepartoFondosDetalle({ repartoId, draftId }: Props) {
     });
   const isOverallocated = !percentagesAreComplete && percentageTotal > 100;
 
+  useEffect(() => {
+    if (
+      draft
+      || editingId
+      || percentagesCustomized.current
+      || deficitEstimates.length === 0
+      || !suggestedAllocation
+    ) return;
+    setPercentageInputs(Object.fromEntries(categories.map((category) => [
+      category,
+      String(suggestedAllocation.percentages[category] ?? 0),
+    ])));
+  }, [categories, deficitEstimates.length, draft, editingId, suggestedAllocation]);
+
   const resetForm = () => {
+    percentagesCustomized.current = false;
     setDescription("");
     setTotalBs("");
     setCurrency("Bs");
@@ -246,6 +330,7 @@ export default function RepartoFondosDetalle({ repartoId, draftId }: Props) {
   };
 
   const updatePercentage = (category: string, value: string) => {
+    percentagesCustomized.current = true;
     setPercentageInputs((current) => ({
       ...current,
       [category]: value,
@@ -302,6 +387,7 @@ export default function RepartoFondosDetalle({ repartoId, draftId }: Props) {
   };
 
   const editIncome = (income: Income) => {
+    percentagesCustomized.current = true;
     setEditingId(income.id);
     setDescription(income.description);
     setTotalBs(String(income.totalBs));
@@ -401,6 +487,32 @@ export default function RepartoFondosDetalle({ repartoId, draftId }: Props) {
                 </p>
               </div>
             </div>
+            {deficitEstimates.length > 0 && <section className="mt-4 rounded-xl border border-amber-300/35 bg-amber-950/20 p-4" aria-label="Estimado para cubrir saldos negativos">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h4 className="text-xs uppercase tracking-wide text-amber-100">Estimado para llevar los saldos negativos a cero</h4>
+                  <p className="mt-1 text-xs text-white/55">Déficit total detectado · {formatMoney(totalDeficit, currency)}</p>
+                </div>
+                {!draft && !editingId && suggestedAllocation && <button type="button" onClick={() => {
+                  percentagesCustomized.current = true;
+                  setPercentageInputs(Object.fromEntries(categories.map((category) => [
+                    category,
+                    String(suggestedAllocation.percentages[category] ?? 0),
+                  ])));
+                }} className="min-h-9 rounded-lg border border-amber-300/35 px-3 py-2 text-[10px] uppercase text-amber-100 hover:bg-amber-300/10">
+                  Aplicar estimado
+                </button>}
+              </div>
+              <ul className="mt-3 grid gap-2 text-xs sm:grid-cols-2">
+                {deficitEstimates.map((item) => <li key={item.category} className="flex justify-between gap-3 text-white/75">
+                  <span>{item.category}</span>
+                  <span className="shrink-0 text-red-200">{formatMoney(item.amount, currency)}</span>
+                </li>)}
+              </ul>
+              {previewTotal > 0 && <p className={`mt-3 text-xs ${previewTotal + 0.005 < totalDeficit ? "text-red-200" : "text-white/60"}`}>
+                Este ingreso puede cubrir {formatMoney(Math.min(previewTotal, totalDeficit), currency)} de los {formatMoney(totalDeficit, currency)} estimados.
+              </p>}
+            </section>}
             <div
               className="mt-3 h-2 overflow-hidden rounded-full bg-white/10"
               role="progressbar"
